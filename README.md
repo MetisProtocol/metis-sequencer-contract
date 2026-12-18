@@ -50,8 +50,38 @@ escrow, so the escrow uses the owner already authenticated by the pool.
 
 Changing the L2 recipient does not edit the L1 setting. The setting is bound
 to the registering owner. Review both destinations after any ownership change.
-The owner may change or clear the L1 setting during the exit delay.
+A whitelisted owner may change or clear the L1 setting during the exit delay.
 Finalization clears it. Previously submitted bridge messages are unaffected.
+
+### Preparing a forced exit on the deployed Ethereum pool
+
+The pool forwards the entire `msg.value` to the escrow. The escrow selects the
+reward route at execution time. A change during multisig signing or before
+inclusion can invalidate the signed fee or change where the rewards go.
+
+1. Check the active node's `owner` and `rewardRecipient` in
+   `LockingPool.sequencers(id)`. If the L2 recipient is zero, the owner must
+   set it while still whitelisted. Even a forced L1 exit requires this field.
+2. To prevent the owner from switching routes, have the pool admin call
+   `LockingPool.setWhitelist(owner, false)` and wait for confirmation in an
+   earlier block. This affects every node owned by that address and preserves
+   the existing L1 payee. The owner can still change the route before a public
+   MultiSend that bundles removal and `forceUnlock` is included.
+3. Before collecting signatures for `LockingPool.forceUnlock(id, l2Gas)`,
+   confirm the owner is unchanged and `whitelist(owner)` is false. Recheck
+   the status, L2 recipient, pending reward and `LockingInfo.l1RewardRecipient(id)`.
+   - For a nonzero L1 payee, use zero ETH and zero L2 gas. Any ETH reverts
+     with `UnexpectedBridgeFee`, even with no pending reward.
+   - With no L1 payee and no reward, send zero ETH. The escrow skips the bridge
+     and would retain any ETH sent with the call.
+   - With no L1 payee and a positive reward, stop if the Messenger blocks bridge
+     deposits. Removing the owner from the whitelist cannot force an L1 payout.
+     If deposits are enabled, use the current bridge gas limit and fee quote.
+     The fee can be zero.
+4. Simulate the exact call again before execution. Rewards can still accrue.
+   Plan for the admin to restore whitelist access before the owner calls
+   `unlockClaim` to recover principal. Restoring access also lets the owner
+   change the payee for any later rewards.
 
 The tests in `ts-src/test/L1Rewards.ts` use the saved mainnet proxy and
 implementation bytecode and exercise an escrow-only upgrade locally.

@@ -248,6 +248,47 @@ describe("LockingInfo L1 rewards", () => {
     expect(await token.balanceOf(owner)).eq(0);
   });
 
+  it("preserves the L1 payee on forceUnlock after whitelist removal", async () => {
+    const { info, pool, admin, owner, l1, token, bridge } =
+      await loadFixture(fixture);
+    await info.connect(owner).setL1RewardRecipient(1, l1);
+    await pool.connect(admin).setWhitelist(owner, false);
+    expect(await pool.whitelist(owner)).eq(false);
+    for (const payee of [ethers.ZeroAddress, owner.address]) {
+      await expect(
+        info.connect(owner).setL1RewardRecipient(1, payee),
+      ).to.be.revertedWithCustomError(info, "NotWhitelisted");
+    }
+    expect(await info.l1RewardRecipient(1)).eq(l1.address);
+    await expect(pool.connect(admin).forceUnlock(1, 0))
+      .to.emit(info, "RewardPaidOnL1")
+      .withArgs(1, l1, 25);
+    const seq = await pool.sequencers(1);
+    expect(seq.status).eq(1);
+    expect(seq.reward).eq(0);
+    expect(await token.balanceOf(l1)).eq(25);
+    expect(await token.balanceOf(bridge)).eq(0);
+
+    await time.increaseTo(seq.unlockClaimTime);
+    await expect(
+      pool.connect(owner).unlockClaim(1, 0),
+    ).to.be.revertedWithCustomError(pool, "NotWhitelisted");
+    await pool.connect(admin).setWhitelist(owner, true);
+    await pool.connect(owner).unlockClaim(1, 0);
+    expect(await token.balanceOf(owner)).eq(100);
+  });
+
+  it("rejects ETH on forceUnlock with an L1 payee even without rewards", async () => {
+    const { info, pool, second, l1 } = await loadFixture(fixture);
+    await info.connect(second).setL1RewardRecipient(2, l1);
+    expect((await pool.sequencers(2)).reward).eq(0);
+    await expect(
+      pool.forceUnlock(2, 0, { value: 1 }),
+    ).to.be.revertedWithCustomError(info, "UnexpectedBridgeFee");
+    await pool.forceUnlock(2, 0);
+    expect((await pool.sequencers(2)).status).eq(1);
+  });
+
   it("allows opting in while inactive for rewards credited after exit", async () => {
     const { info, pool, owner, l1, l2, token, bridge, reward } =
       await loadFixture(fixture);
@@ -283,6 +324,10 @@ describe("LockingInfo L1 rewards", () => {
     await expect(
       pool.connect(successor).unlock(4, 0),
     ).to.be.revertedWithCustomError(pool, "NoRewardRecipient");
+    await expect(pool.forceUnlock(4, 0)).to.be.revertedWithCustomError(
+      pool,
+      "NoRewardRecipient",
+    );
     await pool.connect(successor).setSequencerRewardRecipient(4, l2);
     await pool.connect(successor).unlock(4, 0);
     expect((await pool.sequencers(4)).status).eq(1);
