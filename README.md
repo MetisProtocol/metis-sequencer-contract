@@ -14,6 +14,48 @@ Main contract code function introduction:
 2. LockingInfo: This contract keeps locked tokens information for LockingPool
 3. MetisSequencerSet: This contract controls blocks production on metis layer2
 
+## Optional L1 reward payouts
+
+This change upgrades only the **LockingInfo** escrow proxy. The deployed Ethereum
+LockingPool retains its BFT exit check. The pool source on this branch differs
+from that deployment. Avoid the broad `l1` deployment tag for this upgrade.
+The escrow appends one mapping at slot 111 and needs no initializer call.
+
+The default reward path is unchanged. Each whitelisted sequencer owner can
+choose a separate Ethereum METIS payee. Verify control of that address on
+Ethereum, especially for Safes and distribution contracts.
+
+Authorization uses the owner recorded in `LockingPool.sequencers(id)` while
+the node is active or awaiting its final claim. The legacy pool can associate
+several nodes with one owner, and `seqOwners(owner)` only holds one ID.
+During the final claim the pool marks the node unlocked before calling the
+escrow, so the escrow uses the owner already authenticated by the pool.
+
+1. Check the existing pool's `sequencers(id).rewardRecipient`. The pool requires a
+   nonzero L2 recipient even for L1 payouts. If needed, set a valid L2 recipient
+   using `LockingPool.setSequencerRewardRecipient` while the node is active.
+2. As the sequencer owner, call `LockingInfo.setL1RewardRecipient(id, payee)`
+   on the escrow proxy. Read back `LockingInfo.l1RewardRecipient(id)` and
+   verify it matches the intended L1 payee. Zero selects the original L2 route.
+   A contract owner must be able to make this call.
+3. Use the existing pool methods with zero ETH and zero L2 gas for L1 payouts.
+   `withdrawRewards`, `unlock`, and `forceUnlock` pay outstanding rewards on L1.
+   After the exit delay, `unlockClaim` returns principal to the owner and pays
+   any later rewards to the L1 payee. The pool's eligibility rules still apply.
+   With zero pending rewards, `withdrawRewards` skips the escrow entirely, so
+   the escrow cannot reject ETH accidentally attached to that call.
+4. Check the METIS transfer and `RewardPaidOnL1` for a positive L1 payout.
+   The existing `ClaimRewards` event reports the actual payee. A failed token
+   transfer reverts the operation. It never retries through the bridge.
+
+Changing the L2 recipient does not edit the L1 setting. The setting is bound
+to the registering owner. Review both destinations after any ownership change.
+The owner may change or clear the L1 setting during the exit delay.
+Finalization clears it. Previously submitted bridge messages are unaffected.
+
+The tests in `ts-src/test/L1Rewards.ts` use the saved mainnet proxy and
+implementation bytecode and exercise an escrow-only upgrade locally.
+
 # Example
 
 Deploy
