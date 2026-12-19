@@ -14,77 +14,41 @@ Main contract code function introduction:
 2. LockingInfo: This contract keeps locked tokens information for LockingPool
 3. MetisSequencerSet: This contract controls blocks production on metis layer2
 
-## Optional L1 reward payouts
+## L1 rewards for forced exits
 
-This change upgrades only the **LockingInfo** escrow proxy. The deployed Ethereum
-LockingPool retains its BFT exit check. The pool source on this branch differs
-from that deployment. Avoid the broad `l1` deployment tag for this upgrade.
-The escrow appends one mapping at slot 111 and needs no initializer call.
+Only forced exits initiated after both upgrades settle rewards on Ethereum.
+Regular `withdrawRewards`, voluntary `unlock` and exits already in progress
+keep the original bridge route for positive rewards. Owners cannot configure
+a separate L1 recipient.
 
-The default reward path is unchanged. Each whitelisted sequencer owner can
-choose a separate Ethereum METIS payee. Verify control of that address on
-Ethereum, especially for Safes and distribution contracts.
+### Ethereum upgrade order
 
-Authorization uses the owner recorded in `LockingPool.sequencers(id)` while
-the node is active or awaiting its final claim. The legacy pool can associate
-several nodes with one owner, and `seqOwners(owner)` only holds one ID.
-During the final claim the pool marks the node unlocked before calling the
-escrow, so the escrow uses the owner already authenticated by the pool.
+1. Upgrade the existing `LockingInfo` proxy to `LockingInfo`. This appends
+   `isForcedExit` at slot 111 to the deployed mainnet layout.
+2. Upgrade the existing `LockingPool` proxy to **`MainnetLockingPool`**.
+   It adds no storage and preserves Ethereum's voluntary exit BFT check and
+   current-owner whitelist check on ownership transfers. The deployment
+   script selects this implementation for the `mainnet` network.
 
-1. Check the existing pool's `sequencers(id).rewardRecipient`. The pool requires a
-   nonzero L2 recipient even for L1 payouts. If needed, set a valid L2 recipient
-   using `LockingPool.setSequencerRewardRecipient` while the node is active.
-2. As the sequencer owner, call `LockingInfo.setL1RewardRecipient(id, payee)`
-   on the escrow proxy. Read back `LockingInfo.l1RewardRecipient(id)` and
-   verify it matches the intended L1 payee. Zero selects the original L2 route.
-   A contract owner must be able to make this call.
-3. Use the existing pool methods with zero ETH and zero L2 gas for L1 payouts.
-   `withdrawRewards`, `unlock`, and `forceUnlock` pay outstanding rewards on L1.
-   After the exit delay, `unlockClaim` returns principal to the owner and pays
-   any later rewards to the L1 payee. The pool's eligibility rules still apply.
-   With zero pending rewards, `withdrawRewards` skips the escrow entirely, so
-   the escrow cannot reject ETH accidentally attached to that call.
-4. Check the METIS transfer and `RewardPaidOnL1` for a positive L1 payout.
-   The existing `ClaimRewards` event reports the actual payee. A failed token
-   transfer reverts the operation. It never retries through the bridge.
+Use one governance batch in this order where possible. Neither proxy needs
+an initializer call. Avoid the broad `l1` deployment tag. Keep both upgrades
+in place until all forced exits have been claimed.
 
-Changing the L2 recipient does not edit the L1 setting. The setting is bound
-to the registering owner. Review both destinations after any ownership change.
-A whitelisted owner may change or clear the L1 setting during the exit delay.
-Finalization clears it. Previously submitted bridge messages are unaffected.
+### Forcing and claiming an exit
 
-### Preparing a forced exit on the deployed Ethereum pool
-
-The pool forwards the entire `msg.value` to the escrow. The escrow selects the
-reward route at execution time. A change during multisig signing or before
-inclusion can invalidate the signed fee or change where the rewards go.
-
-1. Check the active node's `owner` and `rewardRecipient` in
-   `LockingPool.sequencers(id)`. If the L2 recipient is zero, the owner must
-   set it while still whitelisted. Even a forced L1 exit requires this field.
-2. To prevent the owner from switching routes, have the pool admin call
-   `LockingPool.setWhitelist(owner, false)` and wait for confirmation in an
-   earlier block. This affects every node owned by that address and preserves
-   the existing L1 payee. The owner can still change the route before a public
-   MultiSend that bundles removal and `forceUnlock` is included.
-3. Before collecting signatures for `LockingPool.forceUnlock(id, l2Gas)`,
-   confirm the owner is unchanged and `whitelist(owner)` is false. Recheck
-   the status, L2 recipient, pending reward and `LockingInfo.l1RewardRecipient(id)`.
-   - For a nonzero L1 payee, use zero ETH and zero L2 gas. Any ETH reverts
-     with `UnexpectedBridgeFee`, even with no pending reward.
-   - With no L1 payee and no reward, send zero ETH. The escrow skips the bridge
-     and would retain any ETH sent with the call.
-   - With no L1 payee and a positive reward, stop if the Messenger blocks bridge
-     deposits. Removing the owner from the whitelist cannot force an L1 payout.
-     If deposits are enabled, use the current bridge gas limit and fee quote.
-     The fee can be zero.
-4. Simulate the exact call again before execution. Rewards can still accrue.
-   Plan for the admin to restore whitelist access before the owner calls
-   `unlockClaim` to recover principal. Restoring access also lets the owner
-   change the payee for any later rewards.
-
-The tests in `ts-src/test/L1Rewards.ts` use the saved mainnet proxy and
-implementation bytecode and exercise an escrow-only upgrade locally.
+1. Check `LockingPool.sequencers(id).owner` and remaining network capacity.
+   For contract owners, verify how they will call `unlockClaim` and distribute
+   the METIS they receive. Forced exits bypass the voluntary exit BFT check.
+2. The pool owner calls `forceUnlock(id, 0)` with zero ETH. Pending METIS
+   goes directly to the sequencer owner recorded at execution. The L2
+   recipient can be zero and stays unchanged. Check `RewardPaidOnL1` and
+   `ClaimRewards` for positive payouts. Verify `LockingInfo.isForcedExit(id)`
+   even when no rewards were due. Principal stays locked.
+3. At or after `unlockClaimTime`, the whitelisted sequencer owner calls
+   `unlockClaim(id, 0)` with zero ETH while the pool is unpaused. The owner
+   receives principal and any later rewards on L1. Success clears the flag.
+   Both stages reject ETH and revert on failed transfers without using the
+   bridge. The L1 Messenger can remain paused throughout.
 
 # Example
 

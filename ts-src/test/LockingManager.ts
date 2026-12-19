@@ -1284,7 +1284,7 @@ describe("locking", async () => {
     }
   });
 
-  it("forceUnlkock", async () => {
+  it("forceUnlock", async () => {
     const {
       lockingInfo,
       lockingPool,
@@ -1326,9 +1326,9 @@ describe("locking", async () => {
 
     await timeHelper.setNextBlockTimestamp(nextBlockTime);
 
-    expect(await lockingPool.connect(admin).forceUnlock(1, 0), "forceUnlock")
+    await expect(lockingPool.connect(admin).forceUnlock(1, 0), "forceUnlock")
       .emit(lockingInfo, "ClaimRewards")
-      .withArgs(1, recipient, 0, 0);
+      .withArgs(1, wallet0.address, 0, 0);
 
     expect(await lockingPool.seqStatuses(2), "active").eq(0);
     expect(await lockingPool.seqStatuses(1), "inactive").eq(1);

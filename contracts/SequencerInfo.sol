@@ -81,22 +81,10 @@ contract SequencerInfo is OwnableUpgradeable, ISequencerInfo {
      * @dev setSequencerOwner update sequencer owner
      * @param _seqId The sequencerId
      * @param _owner the new owner
-     * @notice whitelisting is still required for the new owner
+     * @notice Whitelist checks depend on the deployed pool version.
      */
     function setSequencerOwner(uint256 _seqId, address _owner) external {
-        if (_owner == address(0)) {
-            revert NullAddress();
-        }
-
-        // the new owner should be whitelisted
-        if (!whitelist[_owner]) {
-            revert NotWhitelisted();
-        }
-
-        // the new owner doesn't have any sequencer nodes
-        if (seqOwners[_owner] != 0) {
-            revert OwnedSequencer();
-        }
+        _checkOwnerTransfer(_owner);
 
         Sequencer storage seq = sequencers[_seqId];
         if (seq.status != Status.Active) {
@@ -111,6 +99,22 @@ contract SequencerInfo is OwnableUpgradeable, ISequencerInfo {
         delete seqOwners[owner];
         seqOwners[_owner] = _seqId;
         emit SequencerOwnerChanged(_seqId, _owner);
+    }
+
+    function _checkOwnerTransfer(address _owner) internal view virtual {
+        if (_owner == address(0)) {
+            revert NullAddress();
+        }
+
+        // the new owner should be whitelisted
+        if (!whitelist[_owner]) {
+            revert NotWhitelisted();
+        }
+
+        // the new owner doesn't have any sequencer nodes
+        if (seqOwners[_owner] != 0) {
+            revert OwnedSequencer();
+        }
     }
 
     function _lockFor(

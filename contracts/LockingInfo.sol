@@ -9,7 +9,6 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 import {IL1ERC20Bridge} from "./interfaces/IL1ERC20Bridge.sol";
 import {ILockingInfo} from "./interfaces/ILockingInfo.sol";
 import {ISequencerInfo} from "./interfaces/ISequencerInfo.sol";
-import {ILockingPoolView} from "./interfaces/ILockingPoolView.sol";
 
 contract LockingInfo is ILockingInfo, OwnableUpgradeable {
     using SafeERC20 for IERC20;
@@ -31,19 +30,9 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
     // the reward payer
     address public rewardPayer;
 
-    struct L1RewardRoute {
-        address operator;
-        address recipient;
-    }
+    // Appended at slot 111. Existing exits keep the original bridge route.
+    mapping(uint256 seqId => bool) public override isForcedExit;
 
-    // Appended after rewardPayer. Existing sequencers keep their L2 route.
-    mapping(uint256 seqId => L1RewardRoute route) private _l1Rewards;
-
-    event L1RewardRecipientChanged(
-        uint256 indexed seqId,
-        address indexed operator,
-        address indexed recipient
-    );
     event RewardPaidOnL1(
         uint256 indexed seqId,
         address indexed recipient,
@@ -51,7 +40,6 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
     );
 
     error UnexpectedBridgeFee();
-    error InvalidL1Recipient();
 
     modifier OnlyManager() {
         require(msg.sender == manager, "Not manager");
@@ -112,38 +100,6 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
     function setRewardPayer(address _payer) external onlyOwner {
         rewardPayer = _payer;
         emit SetRewardPayer(_payer);
-    }
-
-    /// @notice Opt into L1 METIS payouts or pass zero to restore the L2 route.
-    /// @dev Only the sequencer owner can choose. The pool still requires its
-    ///      separate L2 rewardRecipient to be configured before starting exit.
-    function setL1RewardRecipient(uint256 _seqId, address _recipient) external {
-        if (!ILockingPoolView(manager).whitelist(msg.sender)) {
-            revert ISequencerInfo.NotWhitelisted();
-        }
-        if (_seqId == 0 || _rewardOwner(_seqId) != msg.sender) {
-            revert ISequencerInfo.NotSeqOwner();
-        }
-        if (_recipient == address(this) || _recipient == manager) {
-            revert InvalidL1Recipient();
-        }
-
-        if (_recipient == address(0)) {
-            delete _l1Rewards[_seqId];
-        } else {
-            _l1Rewards[_seqId] = L1RewardRoute(msg.sender, _recipient);
-        }
-        emit L1RewardRecipientChanged(_seqId, msg.sender, _recipient);
-    }
-
-    /// @notice Effective L1 payee, or zero for the existing bridge route.
-    function l1RewardRecipient(uint256 _seqId) public view returns (address) {
-        L1RewardRoute memory route = _l1Rewards[_seqId];
-        if (route.recipient == address(0)) return address(0);
-        return
-            _rewardOwner(_seqId) == route.operator
-                ? route.recipient
-                : address(0);
     }
 
     /**
@@ -243,7 +199,7 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
      * @param _seqId the sequencer id
      * @param _reward the reward to withdraw
      * @param _seq the current sequencer state
-     * @param _l2gas Bridge gas limit, ignored for L1 rewards.
+     * @param _l2gas the l2gas for L1bridge
      */
     function initializeUnlock(
         uint256 _seqId,
@@ -251,13 +207,28 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         uint32 _l2gas,
         ISequencerInfo.Sequencer calldata _seq
     ) external payable override OnlyManager {
-        _liquidateReward(
-            _seqId,
-            _reward,
-            _seq.rewardRecipient,
-            _l2gas,
-            l1RewardRecipient(_seqId)
-        );
+        _liquidateReward(_seqId, _reward, _seq.rewardRecipient, _l2gas);
+        _emitUnlockInit(_seqId, _reward, _seq);
+    }
+
+    /// @dev Only the pool can start a forced exit. Record it even if no
+    /// rewards are due yet, since the MPC can credit rewards during the delay.
+    function initializeForcedUnlock(
+        uint256 _seqId,
+        uint256 _reward,
+        ISequencerInfo.Sequencer calldata _seq
+    ) external payable override OnlyManager {
+        if (msg.value != 0) revert UnexpectedBridgeFee();
+        isForcedExit[_seqId] = true;
+        _payRewardOnL1(_seqId, _seq.owner, _reward);
+        _emitUnlockInit(_seqId, _reward, _seq);
+    }
+
+    function _emitUnlockInit(
+        uint256 _seqId,
+        uint256 _reward,
+        ISequencerInfo.Sequencer calldata _seq
+    ) internal {
         emit UnlockInit(
             _seq.signer,
             _seqId,
@@ -271,12 +242,12 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
 
     /**
      * @dev finalizeUnlock the last step to unlock
-     * @param _operator Sequencer owner receiving the principal on L1.
+     * @param _operator Owner authenticated by the pool at claim time.
      * @param _seqId the sequencer id
      * @param _amount locked amount
      * @param _reward reward amount
-     * @param _recipient Original L2 reward recipient.
-     * @param _l2gas Bridge gas limit, ignored for L1 rewards.
+     * @param _recipient recipient
+     * @param _l2gas the l2gas for L1bridge
      */
     function finalizeUnlock(
         address _operator,
@@ -285,25 +256,23 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         uint256 _reward,
         address _recipient,
         uint32 _l2gas
-    ) external payable OnlyManager {
-        // The pool has already marked this node Unlocked. Use the owner
-        // authenticated by unlockClaim for the last payout.
-        L1RewardRoute memory route = _l1Rewards[_seqId];
-        address payee = route.operator == _operator
-            ? route.recipient
-            : address(0);
-        delete _l1Rewards[_seqId];
-        if (payee != address(0) && msg.value != 0) revert UnexpectedBridgeFee();
+    ) external payable override OnlyManager {
+        bool forced = isForcedExit[_seqId];
+        if (forced) {
+            if (msg.value != 0) revert UnexpectedBridgeFee();
+            delete isForcedExit[_seqId];
+        }
 
-        // update totalLocked value
-        uint256 _tatalLocked = totalLocked - _amount;
-        totalLocked = _tatalLocked;
-
+        totalLocked -= _amount;
         IERC20(l1Token).safeTransfer(_operator, _amount);
         if (_reward > 0) {
-            _liquidateReward(_seqId, _reward, _recipient, _l2gas, payee);
+            if (forced) {
+                _payRewardOnL1(_seqId, _operator, _reward);
+            } else {
+                _liquidateReward(_seqId, _reward, _recipient, _l2gas);
+            }
         }
-        emit Unlocked(_operator, _seqId, _amount, _tatalLocked);
+        emit Unlocked(_operator, _seqId, _amount, totalLocked);
     }
 
     function liquidateReward(
@@ -312,13 +281,7 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         address _recipient,
         uint32 _l2gas
     ) external payable override OnlyManager {
-        _liquidateReward(
-            _seqId,
-            _amount,
-            _recipient,
-            _l2gas,
-            l1RewardRecipient(_seqId)
-        );
+        _liquidateReward(_seqId, _amount, _recipient, _l2gas);
     }
 
     /**
@@ -357,44 +320,36 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         );
     }
 
-    // The legacy pool's owner-to-ID index can only represent one node.
-    // A finalized record retains its owner but cannot configure new rewards.
-    function _rewardOwner(uint256 _seqId) internal view returns (address) {
-        (
-            ,
-            address operator,
-            ,
-            ,
-            ,
-            ISequencerInfo.Status status
-        ) = ILockingPoolView(manager).sequencers(_seqId);
-        if (
-            status == ISequencerInfo.Status.Active ||
-            status == ISequencerInfo.Status.Inactive
-        ) return operator;
-        return address(0);
-    }
-
     function _liquidateReward(
         uint256 _seqId,
         uint256 _amount,
         address _recipient,
-        uint32 _l2gas,
-        address payee
+        uint32 _l2gas
     ) internal {
-        if (payee == address(0)) {
-            _bridgeTo(_recipient, _amount, _l2gas);
-            payee = _recipient;
-        } else {
-            if (msg.value != 0) revert UnexpectedBridgeFee();
-            if (_amount > 0) {
-                IERC20(l1Token).safeTransfer(payee, _amount);
-                emit RewardPaidOnL1(_seqId, payee, _amount);
-            }
+        _bridgeTo(_recipient, _amount, _l2gas);
+        _recordReward(_seqId, _recipient, _amount);
+    }
+
+    function _payRewardOnL1(
+        uint256 _seqId,
+        address _owner,
+        uint256 _amount
+    ) internal {
+        if (_amount > 0) {
+            IERC20(l1Token).safeTransfer(_owner, _amount);
+            emit RewardPaidOnL1(_seqId, _owner, _amount);
         }
+        _recordReward(_seqId, _owner, _amount);
+    }
+
+    function _recordReward(
+        uint256 _seqId,
+        address _recipient,
+        uint256 _amount
+    ) internal {
         uint256 total = totalRewardsLiquidated + _amount;
         totalRewardsLiquidated = total;
-        emit ClaimRewards(_seqId, payee, _amount, total);
+        emit ClaimRewards(_seqId, _recipient, _amount, total);
     }
 
     function _bridgeTo(

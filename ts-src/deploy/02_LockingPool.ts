@@ -21,6 +21,10 @@ const func: DeployFunction = async function (hre) {
     process.env[`${networkName}_proxy_admin`.toUpperCase()] || deployer;
 
   await hre.deployments.deploy(LockingPoolContractName, {
+    contract:
+      networkName === "mainnet"
+        ? "MainnetLockingPool"
+        : LockingPoolContractName,
     from: deployer,
     proxy: {
       proxyContract: "OpenZeppelinTransparentProxy",
