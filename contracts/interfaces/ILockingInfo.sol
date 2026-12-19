@@ -175,6 +175,14 @@ interface ILockingInfo {
         ISequencerInfo.Sequencer calldata _seq
     ) external payable;
 
+    function initializeForcedUnlock(
+        uint256 _seqId,
+        uint256 _reward,
+        ISequencerInfo.Sequencer calldata _seq
+    ) external payable;
+
+    function isForcedExit(uint256 _seqId) external view returns (bool);
+
     function finalizeUnlock(
         address _owner,
         uint256 _seqId,

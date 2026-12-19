@@ -33,6 +33,11 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
     // the number of batch that signer can be updated since the last update
     uint256 public signerUpdateThrottle;
 
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
     function initialize(address _escrow) external initializer {
         exitDelayPeriod = 21 days;
         rewardPerBlock = 761000 gwei;
@@ -315,9 +320,10 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
     }
 
     /**
-     * @dev forceUnlock Allow owner to force a sequencer node to exit
+     * @dev Only the pool owner can force an exit. Send zero ETH.
+     *      The sequencer owner receives rewards on L1.
      * @param _seqId the sequencer id
-     * @param _l2Gas l2 gas limit, see above for the detail
+     * @param _l2Gas Retained for ABI compatibility and ignored on forced exits.
      */
     function forceUnlock(
         uint256 _seqId,
@@ -328,7 +334,7 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
 
     /**
      * @dev unlockClaim claim your locked tokens after the waiting period is passed
-     *      l2 fee is required if you have unclaimed reward
+     *      Send zero ETH for forced exits, including claims with late rewards.
      *
      * @param _seqId sequencer id
      * @param _l2Gas l2 gas limit
@@ -343,7 +349,7 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
         }
 
         address recipient = seq.rewardRecipient;
-        if (recipient == address(0)) {
+        if (recipient == address(0) && !escrow.isForcedExit(_seqId)) {
             revert NoRewardRecipient();
         }
 
@@ -506,16 +512,12 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
             revert SeqNotActive();
         }
 
-        if (!_force && seq.owner != msg.sender) {
-            revert NotSeqOwner();
-        }
-
         --seqStatuses[Status.Active];
         ++seqStatuses[Status.Inactive];
 
-        address recipient = seq.rewardRecipient;
-        if (recipient == address(0)) {
-            revert NoRewardRecipient();
+        if (!_force) {
+            _checkVoluntaryExit(seq.owner);
+            if (seq.rewardRecipient == address(0)) revert NoRewardRecipient();
         }
 
         seq.status = Status.Inactive;
@@ -527,11 +529,24 @@ contract LockingPool is ILockingPool, PausableUpgradeable, SequencerInfo {
         uint256 unclaimed = seq.reward;
         seq.reward = 0;
 
-        escrow.initializeUnlock{value: msg.value}(
-            _seqId,
-            unclaimed,
-            _l2Gas,
-            seq
-        );
+        if (_force) {
+            escrow.initializeForcedUnlock{value: msg.value}(
+                _seqId,
+                unclaimed,
+                seq
+            );
+        } else {
+            escrow.initializeUnlock{value: msg.value}(
+                _seqId,
+                unclaimed,
+                _l2Gas,
+                seq
+            );
+        }
+    }
+
+    /// @dev Counts already reflect the pending exit.
+    function _checkVoluntaryExit(address _owner) internal view virtual {
+        if (_owner != msg.sender) revert NotSeqOwner();
     }
 }

@@ -30,9 +30,25 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
     // the reward payer
     address public rewardPayer;
 
+    // Appended at slot 111. Existing exits keep the original bridge route.
+    mapping(uint256 seqId => bool) public override isForcedExit;
+
+    event RewardPaidOnL1(
+        uint256 indexed seqId,
+        address indexed recipient,
+        uint256 amount
+    );
+
+    error UnexpectedBridgeFee();
+
     modifier OnlyManager() {
         require(msg.sender == manager, "Not manager");
         _;
+    }
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
     }
 
     function initialize(
@@ -192,6 +208,27 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         ISequencerInfo.Sequencer calldata _seq
     ) external payable override OnlyManager {
         _liquidateReward(_seqId, _reward, _seq.rewardRecipient, _l2gas);
+        _emitUnlockInit(_seqId, _reward, _seq);
+    }
+
+    /// @dev Only the pool can start a forced exit. Record it even if no
+    /// rewards are due yet, since the MPC can credit rewards during the delay.
+    function initializeForcedUnlock(
+        uint256 _seqId,
+        uint256 _reward,
+        ISequencerInfo.Sequencer calldata _seq
+    ) external payable override OnlyManager {
+        if (msg.value != 0) revert UnexpectedBridgeFee();
+        isForcedExit[_seqId] = true;
+        _payRewardOnL1(_seqId, _seq.owner, _reward);
+        _emitUnlockInit(_seqId, _reward, _seq);
+    }
+
+    function _emitUnlockInit(
+        uint256 _seqId,
+        uint256 _reward,
+        ISequencerInfo.Sequencer calldata _seq
+    ) internal {
         emit UnlockInit(
             _seq.signer,
             _seqId,
@@ -205,7 +242,7 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
 
     /**
      * @dev finalizeUnlock the last step to unlock
-     * @param _operator the sequencer id
+     * @param _operator Owner authenticated by the pool at claim time.
      * @param _seqId the sequencer id
      * @param _amount locked amount
      * @param _reward reward amount
@@ -219,16 +256,23 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         uint256 _reward,
         address _recipient,
         uint32 _l2gas
-    ) external payable OnlyManager {
-        // update totalLocked value
-        uint256 _tatalLocked = totalLocked - _amount;
-        totalLocked = _tatalLocked;
+    ) external payable override OnlyManager {
+        bool forced = isForcedExit[_seqId];
+        if (forced) {
+            if (msg.value != 0) revert UnexpectedBridgeFee();
+            delete isForcedExit[_seqId];
+        }
 
+        totalLocked -= _amount;
         IERC20(l1Token).safeTransfer(_operator, _amount);
         if (_reward > 0) {
-            _liquidateReward(_seqId, _reward, _recipient, _l2gas);
+            if (forced) {
+                _payRewardOnL1(_seqId, _operator, _reward);
+            } else {
+                _liquidateReward(_seqId, _reward, _recipient, _l2gas);
+            }
         }
-        emit Unlocked(_operator, _seqId, _amount, _tatalLocked);
+        emit Unlocked(_operator, _seqId, _amount, totalLocked);
     }
 
     function liquidateReward(
@@ -283,6 +327,26 @@ contract LockingInfo is ILockingInfo, OwnableUpgradeable {
         uint32 _l2gas
     ) internal {
         _bridgeTo(_recipient, _amount, _l2gas);
+        _recordReward(_seqId, _recipient, _amount);
+    }
+
+    function _payRewardOnL1(
+        uint256 _seqId,
+        address _owner,
+        uint256 _amount
+    ) internal {
+        if (_amount > 0) {
+            IERC20(l1Token).safeTransfer(_owner, _amount);
+            emit RewardPaidOnL1(_seqId, _owner, _amount);
+        }
+        _recordReward(_seqId, _owner, _amount);
+    }
+
+    function _recordReward(
+        uint256 _seqId,
+        address _recipient,
+        uint256 _amount
+    ) internal {
         uint256 total = totalRewardsLiquidated + _amount;
         totalRewardsLiquidated = total;
         emit ClaimRewards(_seqId, _recipient, _amount, total);
